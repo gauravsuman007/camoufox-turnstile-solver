@@ -13,28 +13,26 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
+    # One native runner per CPU family: arm64 is never emulated.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # QEMU lets the amd64 runner build arm64 layers. Registers binfmt_misc
-      # handlers so the kernel can transparently exec foreign-arch ELFs.
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
+      - uses: docker/login-action@v3
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -42,7 +40,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
             type=ref,event=pr
@@ -59,9 +57,95 @@ jobs:
       #      from any runner (including arm64 self-hosted if added later).
       #   2. GHA layer cache (type=gha) -- faster hit on the same runner because
       #      it's stored locally; additive with the registry cache.
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=${{ matrix.arch }}
+          cache-to: |
+            ${{ github.event_name != 'pull_request' && format('type=registry,ref=ghcr.io/{0}:buildcache-{1},mode=max', github.repository, matrix.arch) || '' }}
+            type=gha,mode=max,scope=${{ matrix.arch }}
+          platforms: ${{ matrix.arch == 'amd64' && 'linux/amd64' || 'linux/arm64' }}
+          outputs: >-
+            ${{ (github.event_name != 'pull_request') && format('type=image,"name=ghcr.io/{0}",push-by-digest=true,name-canonical=true,push=true', github.repository) || 'type=cacheonly' }}
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests/image
+          touch "/tmp/digests/image/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-image-${{ matrix.arch }}
+          path: /tmp/digests/image/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-image-*
+          path: /tmp/digests/image
+          merge-multiple: true
+
+      - name: Publish the multi-arch image manifest
+        working-directory: /tmp/digests/image
+        env:
+          IMAGES: "ghcr.io/${{ github.repository }}"
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          for image in $(tr ',' ' ' <<< "$IMAGES"); do
+            args=()
+            while read -r tag; do
+              if [[ "$tag" == "$image:"* ]]; then args+=(-t "$tag"); fi
+            done < <(tr ',' '\n' <<< "$TAGS")
+            docker buildx imagetools create "${args[@]}" $(printf "$image@sha256:%s " *)
+            docker buildx imagetools inspect "${args[1]}"
+          done
+
       # After a successful main-branch push, tell the seeder repo to rebuild so
-      # its image always pairs with the latest sidecar. The secret is a classic
-      # PAT (repo scope) stored as SEEDER_DISPATCH_TOKEN in this repo's secrets.
+      # its image always pairs with the latest sidecar.
       - name: Trigger seeder rebuild
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: peter-evans/repository-dispatch@v3
@@ -69,21 +153,3 @@ jobs:
           token: ${{ secrets.SEEDER_DISPATCH_TOKEN }}
           repository: gauravsuman007/plab-seeder
           event-type: sidecar-updated
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
-            type=gha
-          cache-to: |
-            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
-            type=gha,mode=max
-          # Inline provenance + SBOM; harmless and makes the package page richer.
-          provenance: true
-          sbom: true
