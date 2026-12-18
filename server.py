@@ -35,6 +35,7 @@ single-purpose means no site-specific logic bleeds in."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import string
@@ -66,6 +67,11 @@ class SolveRequest(BaseModel):
         default=None, description="CSS selector to click after loading `url`"
     )
     widget_selector: str = Field(default=".cf-turnstile")
+    render_sitekey: str | None = Field(
+        default=None,
+        description="For pages that create their widget only when an action starts (an `interaction-only` widget with no element on load): "
+                    "render one into `widget_selector` (created at the end of <body> when the page has no such element) with this site key",
+    )
     max_timeout: int = Field(default=90, ge=10, le=180)
 
 
@@ -95,6 +101,7 @@ async def solve(req: SolveRequest) -> SolveResponse:
                 geoip=False,
                 humanize=True,
                 exclude_addons=["UBO"],  # UBO blocks challenges.cloudflare.com
+                main_world_eval=True,    # lets `render_sitekey` reach the page's own window.turnstile ("mw:" prefix)
             ) as b:
                 page = await b.new_page()
 
@@ -117,6 +124,31 @@ async def solve(req: SolveRequest) -> SolveResponse:
                         await page.wait_for_load_state("load", timeout=20_000)
                     except Exception as e:                               # noqa: BLE001
                         log.warning("agree_click %r failed: %s", req.agree_click, e)
+
+                if req.render_sitekey:
+                    # Some sites only render their widget when a download starts. Do what the page would: wait for Cloudflare's script,
+                    # then render a widget with the site's own key into the element (made when the page lacks it).
+                    # Camoufox evaluates in an isolated world unless the code starts with "mw:" (main world): the page's own
+                    # `window.turnstile` is only there.
+                    for _ in range(60):
+                        if await page.evaluate("mw:typeof window.turnstile === 'object' || typeof window.turnstile === 'function'"):
+                            break
+                        await page.wait_for_timeout(500)
+                    else:
+                        raise RuntimeError("Cloudflare's Turnstile script never loaded on that page")
+                    await page.evaluate(
+                        """mw:(([selector, sitekey]) => {
+                            let el = document.querySelector(selector);
+                            if (!el) {
+                                el = document.createElement('div');
+                                if (selector.startsWith('#')) el.id = selector.slice(1);
+                                else if (selector.startsWith('.')) el.className = selector.slice(1);
+                                el.style.cssText = 'min-width:300px;min-height:70px;margin:20px';
+                                document.body.appendChild(el);
+                            }
+                            window.turnstile.render(el, {sitekey, appearance: 'always'});
+                        })(%s)""" % json.dumps([req.widget_selector, req.render_sitekey]),
+                    )
 
                 # Give the widget's async JS a few seconds to inject its iframe
                 # inside the .cf-turnstile div.

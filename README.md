@@ -45,6 +45,13 @@ Response:
 }
 ```
 
+Optional `render_sitekey` for pages that only create their widget once an action starts (an `interaction-only` widget): the sidecar
+renders one itself, with the site's key, into `widget_selector` (made at the end of the page when it is not there):
+
+```json
+{"url": "https://flacdownloader.com/", "widget_selector": "#cf-ts-box", "render_sitekey": "0x4AAAAAAD2MQMVORZcldmdE"}
+```
+
 Optional `pre_post` for a form submit before navigating to `url`:
 
 ```json
