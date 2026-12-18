@@ -136,19 +136,22 @@ async def solve(req: SolveRequest) -> SolveResponse:
                         await page.wait_for_timeout(500)
                     else:
                         raise RuntimeError("Cloudflare's Turnstile script never loaded on that page")
-                    await page.evaluate(
+                    used = await page.evaluate(
                         """mw:(([selector, sitekey]) => {
+                            // An element the page keeps hidden (a captcha prompt shown later) cannot be clicked: use a visible box of our own then.
                             let el = document.querySelector(selector);
-                            if (!el) {
+                            const seen = el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+                            if (!seen) {
                                 el = document.createElement('div');
-                                if (selector.startsWith('#')) el.id = selector.slice(1);
-                                else if (selector.startsWith('.')) el.className = selector.slice(1);
-                                el.style.cssText = 'min-width:300px;min-height:70px;margin:20px';
+                                el.id = 'turnstile-solver-box';
+                                el.style.cssText = 'position:fixed;top:20px;left:20px;z-index:2147483647;min-width:300px;min-height:70px;background:#fff';
                                 document.body.appendChild(el);
                             }
                             window.turnstile.render(el, {sitekey, appearance: 'always'});
+                            return seen ? selector : '#turnstile-solver-box';
                         })(%s)""" % json.dumps([req.widget_selector, req.render_sitekey]),
                     )
+                    req.widget_selector = used
 
                 # Give the widget's async JS a few seconds to inject its iframe
                 # inside the .cf-turnstile div.
